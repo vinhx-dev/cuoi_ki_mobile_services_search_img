@@ -1,0 +1,33 @@
+# Mẫu — dự án chưa có docker-compose. Nếu đã có BE/DB riêng, chỉ cần copy service embedding-worker.
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: app
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./embedding-service/sample_schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d app"]
+      interval: 5s
+      retries: 10
+
+  embedding-worker:
+    build: ./embedding-service
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/app
+      MODEL_NAME: ViT-B-32
+      MODEL_PRETRAINED: openai
+      RESCAN_INTERVAL: "60"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+volumes:
+  pgdata:
