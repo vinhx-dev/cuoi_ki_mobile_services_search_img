@@ -1,74 +1,65 @@
-# embedding-service
+# Tìm sản phẩm bằng ảnh & Tự động điền `products.for_ai.item.auto`
 
-Background worker tạo embedding CLIP (ViT-B-32/openai, 512 chiều, L2-normalized) cho ảnh sản phẩm
-và lưu vào cột `products.embedding` (pgvector). Chạy độc lập với BE: BE chỉ INSERT/UPDATE
-`products`, trigger trong DB gửi `pg_notify('new_product', id)` và worker xử lý ngầm.
+## Cấu trúc thư mục
+```
+embedding-service/
+├── shared/               # Hàm dùng chung
+│   ├── embedding.py      # CLIP model: tải ảnh, embed_bytes, embed_url, cosine
+│   └── db.py             # Kết nối PostgreSQL, trigger, query products.for_ai
+├── worker/               # Service chạy nền
+│   ├── classifier.py     # Hàm riêng: phân loại category, sub_category, primary_color
+│   └── main.py           # Entrypoint chạy nền (LISTEN product_changed + polling)
+├── api/                  # API tìm kiếm ảnh
+│   ├── service.py        # Hàm riêng: decode base64, gọi DB, so sánh > 90%
+│   └── main.py           # FastAPI app: POST /search-img
+└── requirements.txt
+```
 
-## Luồng
-1. Khởi động: load model 1 lần (giữ trong RAM) → setup schema idempotent
-   (extension `vector`, cột `embedding`, `embedding_status`, function + trigger).
-2. `LISTEN new_product` (connection autocommit riêng) → quét bù mọi sản phẩm `pending`.
-3. Nhận id từ NOTIFY → xử lý nếu còn `pending`; mỗi `RESCAN_INTERVAL` giây quét bù lại.
-4. Thành công → `done`; lỗi tải/ảnh hỏng → `failed` (có log), worker không crash.
-5. Mất kết nối DB → tự kết nối lại (backoff 1→30s). SIGINT/SIGTERM → dừng gọn.
+## Cấu trúc `products.for_ai`
+```json
+{
+  "item": {
+    "auto": {
+      "embedding": [0.01, ...],
+      "category": "Áo khoác",
+      "sub_category": "Hoodie",
+      "primary_color": "Đen"
+    },
+    "manual": {
+      "gender": "Unisex",
+      "style": "Streetwear"
+    }
+  }
+}
+```
+- `worker` đọc ảnh từ `products.image`, chỉ cập nhật `for_ai.item.auto` khi rỗng/thiếu hoặc khi `products.image` thay đổi, **giữ nguyên hoàn toàn** `for_ai.item.manual`.
 
-Khi `image_url` thay đổi, trigger BEFORE UPDATE reset `embedding = NULL, embedding_status = 'pending'`,
-trigger AFTER UPDATE gửi NOTIFY → worker tạo lại embedding.
-
-`image_url` hỗ trợ: `http(s)://...`, `file:///...`, hoặc đường dẫn file local.
-
-## Biến môi trường
-| Biến | Mặc định |
-|---|---|
-| `DATABASE_URL` | (bắt buộc) |
-| `MODEL_NAME` | `ViT-B-32` |
-| `MODEL_PRETRAINED` | `openai` |
-| `RESCAN_INTERVAL` | `60` |
-| `DOWNLOAD_TIMEOUT` | `10` |
-| `LOG_LEVEL` | `INFO` |
-
-## Chạy local (Python 3.11)
+## Cài đặt (1 lần)
 ```bash
-cd embedding-service
-python3.11 -m venv .venv && source .venv/bin/activate
-pip install torch --index-url https://download.pytorch.org/whl/cpu
+python3 -m venv .venv && source .venv/bin/activate
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt
-export DATABASE_URL=postgresql://postgres:postgres@localhost:5432/app
-python worker.py
-```
-Postgres phải có extension pgvector (vd image `pgvector/pgvector:pg16`) và user có quyền
-`CREATE EXTENSION`, `ALTER TABLE products`, tạo trigger.
-
-## Chạy Docker
-```bash
-docker compose up -d --build        # db (pgvector) + embedding-worker
-docker compose logs -f embedding-worker
 ```
 
-## Kiểm thử
+## Chạy (trong thư mục `embedding-service`, đã `source .venv/bin/activate`)
 ```bash
-psql postgresql://postgres:postgres@localhost:5432/app
+python -m worker.main                           # terminal 1: chạy nền
+uvicorn api.main:app --host 0.0.0.0 --port 8082 # terminal 2: API search
 ```
+
+## Gọi API `POST /search-img`
+```bash
+curl -X POST http://localhost:8082/search-img \
+  -H "Content-Type: application/json" \
+  -d '{"img": "<base64_image>"}'
+# {"ids": [4, 7]}
+```
+Trang test trên trình duyệt: http://localhost:8082/docs
+
+DB mặc định: `postgresql://postgres:123456@localhost:5432/mobile_ck` (đổi bằng biến `DATABASE_URL`).
+Muốn xử lý lại các product bị lỗi tải ảnh:
 ```sql
--- 1. ảnh hợp lệ
-INSERT INTO products (name, image_url)
-VALUES ('cat', 'https://upload.wikimedia.org/wikipedia/commons/3/3a/Cat03.jpg') RETURNING id;
--- vài giây sau:
-SELECT id, embedding_status, vector_dims(embedding) FROM products ORDER BY id DESC LIMIT 1;
--- kỳ vọng: done | 512
-
--- 2. ảnh hỏng
-INSERT INTO products (name, image_url) VALUES ('broken', 'https://example.com/khong-ton-tai.jpg');
-SELECT id, embedding_status FROM products ORDER BY id DESC LIMIT 1;   -- kỳ vọng: failed
--- worker vẫn chạy (xem log), insert tiếp ảnh hợp lệ vẫn ra 'done'.
-
--- Thử lại các sản phẩm failed:
-UPDATE products SET embedding_status = 'pending' WHERE embedding_status = 'failed';
+UPDATE products
+SET for_ai = for_ai #- '{item,auto,error}'
+WHERE for_ai->'item'->'auto'->>'error' IS NOT NULL;
 ```
-
-Tìm sản phẩm tương tự (cosine distance `<=>`):
-```bash
-python search_example.py 1        # 10 sản phẩm giống id=1 nhất
-```
-Khi dữ liệu lớn, nên tạo index:
-`CREATE INDEX ON products USING hnsw (embedding vector_cosine_ops);`
